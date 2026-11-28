@@ -1,7 +1,1597 @@
 
 ---
-title: "Mini-Project Placeholder"
+title: "Where My People At?"
+subtitle: "Mapping Ecuadorian Communities Across the United States"
+date: "2026-11-27"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
 ---
 
-This is a placeholder for STA9750 Mini-Project 3. Check back soon for more!
+```{r}
+#| label: setup
 
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(sf)
+library(httr2)
+library(gt)
+library(scales)
+library(ggiraph)
+library(patchwork)
+library(viridis)
+
+options(tigris_use_cache = TRUE)
+options(timeout = 600)
+
+data_dir <- "data/mp03"
+
+dir.create(
+  data_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+acs_year <- 2024
+
+population_vars <- c(
+  total = "B01003_001",
+  ecuadorian = "B03001_021"
+)
+
+nyc_counties <- c(
+  "005", "047", "061", "081", "085"
+)
+
+cache_data <- function(filename, fetch) {
+  path <- file.path(data_dir, filename)
+
+  if (!file.exists(path)) {
+    result <- fetch()
+    saveRDS(result, path)
+  }
+
+  readRDS(path)
+}
+```
+As an Ecuadorian American located in NYC, I wanted to see how Ecuadorian communities are concentrated across the US. By combining the American Community Survey (ACS) demographic data with NYC PLUTO building records, we can better understand how the Ecuadorians who live in the city have shaped their physical environment. 
+
+# Data Acquisition
+
+## Task 1: CBSA Population Breakdown
+
+```{r}
+#| label: cbsa-acquisition
+
+cbsa_population <- cache_data(
+  "cbsa_ecuadorian_2024.rds",
+  function() {
+    get_acs(
+      geography = "cbsa",
+      variables = population_vars,
+      year = acs_year,
+      survey = "acs5",
+      geometry = TRUE,
+      output = "wide"
+    )
+  }
+)
+
+dim(cbsa_population)
+```
+
+## Task 2: NYC Tract Population Breakdown
+
+```{r}
+#| label: nyc-tract-acquisition
+
+nyc_tracts <- cache_data(
+  "nyc_tract_ecuadorian_2024.rds",
+  function() {
+    get_acs(
+      geography = "tract",
+      variables = population_vars,
+      state = "NY",
+      county = nyc_counties,
+      year = acs_year,
+      survey = "acs5",
+      geometry = TRUE,
+      output = "wide"
+    )
+  }
+)
+
+dim(nyc_tracts)
+```
+
+
+## Task 3: NYC Neighborhood Tabulation Areas
+
+```{r}
+#| label: nta-acquisition
+
+load_nyc_nta <- function() {
+  dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+
+  nta_url <- "https://s-media.nyc.gov/agencies/dcp/assets/files/zip/data-tools/bytes/neighborhood-tabulation-areas/nynta2020_26d.zip"
+
+  zip_path <- file.path(data_dir, "nynta2020.zip")
+  extract_dir <- file.path(data_dir, "nta2020")
+
+  if (!file.exists(zip_path)) {
+    download.file(
+      nta_url,
+      destfile = zip_path,
+      mode = "wb"
+    )
+  }
+
+  shp_files <- list.files(
+    extract_dir,
+    pattern = "\\.shp$",
+    recursive = TRUE,
+    full.names = TRUE,
+    ignore.case = TRUE
+  )
+
+  if (length(shp_files) == 0) {
+    unzip(zip_path, exdir = extract_dir)
+
+    shp_files <- list.files(
+      extract_dir,
+      pattern = "\\.shp$",
+      recursive = TRUE,
+      full.names = TRUE,
+      ignore.case = TRUE
+    )
+  }
+
+  stopifnot(length(shp_files) == 1)
+
+  nta <- st_read(shp_files[1], quiet = TRUE)
+
+  names(nta) <- tolower(names(nta))
+
+  nta |>
+    select(
+      nta2020,
+      ntaname,
+      boroname,
+      ntatype
+    ) |>
+    st_make_valid()
+}
+
+nyc_nta <- load_nyc_nta()
+
+dim(nyc_nta)
+```
+
+# Data Cleaning and Preparation
+
+## Task 4: Spatial Aggregation
+
+```{r}
+#| label: spatial-aggregation
+
+# Use a common projected CRS for spatial intersections.
+tracts_projected <- nyc_tracts |>
+  st_transform(2263) |>
+  st_make_valid()
+
+nta_projected <- nyc_nta |>
+  st_transform(2263) |>
+  st_make_valid()
+
+tract_nta <- st_join(
+  tracts_projected,
+  nta_projected,
+  join = st_intersects,
+  largest = TRUE,
+  left = TRUE
+)
+
+# Each tract should occur exactly once.
+stopifnot(!anyDuplicated(tract_nta$GEOID))
+
+nta_totals <- tract_nta |>
+  st_drop_geometry() |>
+  filter(!is.na(nta2020)) |>
+  group_by(nta2020) |>
+  summarise(
+    population = sum(totalE, na.rm = TRUE),
+    ecuadorian = sum(ecuadorianE, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+nta_population <- nyc_nta |>
+  left_join(nta_totals, by = "nta2020") |>
+  mutate(
+    ecuadorian_share = if_else(
+      population > 0,
+      ecuadorian / population,
+      NA_real_
+    )
+  )
+
+# Verify that spatial aggregation preserves population.
+tibble(
+  original_population = sum(nyc_tracts$totalE, na.rm = TRUE),
+  aggregated_population = sum(nta_population$population, na.rm = TRUE),
+  unmatched_tracts = sum(is.na(tract_nta$nta2020)),
+  original_ecuadorian = sum(nyc_tracts$ecuadorianE, na.rm = TRUE),
+  aggregated_ecuadorian = sum(nta_population$ecuadorian, na.rm = TRUE)
+)
+```
+
+## Task 5: PLUTO Data Acquisition
+
+```{r}
+#| label: pluto-acquisition
+
+load_pluto <- function(page_size = 50000L) {
+
+  path <- file.path(data_dir, "pluto_selected.csv")
+
+  fields <- c(
+    "bbl",
+    "borough",
+    "bct2020",
+    "officearea",
+    "resarea",
+    "comarea",
+    "bldgarea",
+    "unitsres",
+    "numfloors"
+  )
+
+  column_types <- cols(
+    bbl = col_character(),
+    borough = col_character(),
+    bct2020 = col_character(),
+    .default = col_double()
+  )
+
+  if (!file.exists(path)) {
+
+    base_url <- paste0(
+      "https://data.cityofnewyork.us/",
+      "resource/64uk-42ks.csv"
+    )
+
+    pages <- list()
+    offset <- 0L
+
+    repeat {
+
+      response <- request(base_url) |>
+        req_url_query(
+          `$select` = paste(fields, collapse = ","),
+          `$limit` = page_size,
+          `$offset` = offset,
+          `$order` = "bbl, :id"
+        ) |>
+        req_timeout(180) |>
+        req_retry(max_tries = 4) |>
+        req_perform()
+
+      page <- read_csv(
+        I(resp_body_string(response)),
+        col_types = column_types,
+        show_col_types = FALSE
+      )
+
+      stopifnot(all(fields %in% names(page)))
+
+      pages[[length(pages) + 1L]] <- page
+
+      message(
+        "Downloaded ",
+        comma(offset + nrow(page)),
+        " PLUTO records."
+      )
+
+      if (nrow(page) < page_size) {
+        break
+      }
+
+      offset <- offset + page_size
+      Sys.sleep(0.5)
+    }
+
+    combined <- bind_rows(pages)
+
+    stopifnot(nrow(combined) > 800000)
+
+    write_csv(combined, path)
+  }
+
+  read_csv(
+    path,
+    col_types = column_types,
+    show_col_types = FALSE
+  )
+}
+
+pluto <- load_pluto()
+
+dim(pluto)
+```
+
+Data from 2020 - 2024 was pulled from ACS which covered 935 U.S metro areas, 2,327 New York City census tracts, and 262 Neighborhood Tabulation Areas, then joined them with 858,312 PLUTO tax lots. An estimated 204,936 Ecuadorian-origin residents were preserved without data loss. 
+
+# Exploratory Data Analysis
+
+```{r}
+#| label: integrate-pluto-census
+
+borough_fips <- c(
+  "1" = "061",
+  "2" = "005",
+  "3" = "047",
+  "4" = "081",
+  "5" = "085"
+)
+
+pluto_clean <- pluto |>
+  mutate(
+    bct2020 = str_trim(bct2020),
+    GEOID = paste0(
+      "36",
+      unname(borough_fips[str_sub(bct2020, 1, 1)]),
+      str_sub(bct2020, 2, 7)
+    )
+  ) |>
+  filter(str_detect(bct2020, "^[1-5][0-9]{6}$"))
+
+tract_lookup <- tract_nta |>
+  st_drop_geometry() |>
+  select(GEOID, nta2020)
+
+pluto_by_tract <- pluto_clean |>
+  group_by(GEOID) |>
+  summarise(
+    office_area = sum(officearea, na.rm = TRUE),
+    residential_area = sum(resarea, na.rm = TRUE),
+    commercial_area = sum(comarea, na.rm = TRUE),
+    building_area = sum(bldgarea, na.rm = TRUE),
+    residential_units = sum(unitsres, na.rm = TRUE),
+    max_floors = if (all(is.na(numfloors))) {
+      NA_real_
+    } else {
+      max(numfloors, na.rm = TRUE)
+    },
+    .groups = "drop"
+  )
+
+tract_analysis <- nyc_tracts |>
+  st_drop_geometry() |>
+  transmute(
+    GEOID,
+    tract_name = NAME,
+    population = totalE,
+    ecuadorian = ecuadorianE
+  ) |>
+  left_join(pluto_by_tract, by = "GEOID") |>
+  left_join(tract_lookup, by = "GEOID") |>
+  mutate(
+    people_per_1000_sqft = if_else(
+      residential_area > 0,
+      1000 * population / residential_area,
+      NA_real_
+    ),
+    people_per_unit = if_else(
+      residential_units > 0,
+      population / residential_units,
+      NA_real_
+    ),
+    commercial_share = if_else(
+      building_area > 0,
+      commercial_area / building_area,
+      NA_real_
+    )
+  )
+
+nta_buildings <- tract_analysis |>
+  filter(!is.na(nta2020)) |>
+  group_by(nta2020) |>
+  summarise(
+    residential_units = sum(residential_units, na.rm = TRUE),
+    max_floors = if (all(is.na(max_floors))) {
+      NA_real_
+    } else {
+      max(max_floors, na.rm = TRUE)
+    },
+    .groups = "drop"
+  ) |>
+  left_join(
+    nyc_nta |>
+      st_drop_geometry() |>
+      select(nta2020, ntaname, boroname),
+    by = "nta2020"
+  )
+
+validation <- tibble(
+  pluto_records = nrow(pluto),
+  valid_tract_records = nrow(pluto_clean),
+  unique_tax_lots = n_distinct(pluto$bbl),
+  census_tracts = nrow(tract_analysis),
+  matched_tracts = sum(!is.na(tract_analysis$building_area)),
+  original_ecuadorian = sum(nyc_tracts$ecuadorianE, na.rm = TRUE),
+  aggregated_ecuadorian = sum(nta_population$ecuadorian, na.rm = TRUE)
+)
+
+print(validation, width = Inf)
+
+tract_nta |>
+  st_drop_geometry() |>
+  filter(is.na(nta2020)) |>
+  select(GEOID, NAME, totalE, ecuadorianE)
+```
+
+
+## 6.1 Office Floor Area
+
+```{r}
+#| label: office-area-ranking
+
+office_leader <- tract_analysis |>
+  filter(!is.na(office_area)) |>
+  slice_max(office_area, n = 1, with_ties = FALSE)
+
+office_leader |>
+  select(tract_name, GEOID, office_area) |>
+  gt() |>
+  tab_header(title = "NYC's Leading Office Tract") |>
+  cols_label(
+    tract_name = "Census tract",
+    GEOID = "GEOID",
+    office_area = "Office area (sq. ft.)"
+  ) |>
+  fmt_integer(columns = office_area)
+```
+
+Manhattan Census Tract 9 leads the city with `r scales::comma(office_leader$office_area)` square feet of office space.
+
+## 6.2 Residential Units by Neighborhood
+
+```{r}
+#| label: residential-unit-ranking
+
+housing_leaders <- nta_buildings |>
+  slice_max(residential_units, n = 10, with_ties = FALSE)
+
+housing_leaders |>
+  select(ntaname, boroname, residential_units) |>
+  gt() |>
+  tab_header(title = "Neighborhoods with the Most Housing") |>
+  cols_label(
+    ntaname = "Neighborhood",
+    boroname = "Borough",
+    residential_units = "Residential units"
+  ) |>
+  fmt_integer(columns = residential_units) |>
+  data_color(
+    columns = residential_units,
+    palette = c("#EFF6FF", "#60A5FA")
+  ) |>
+  tab_source_note(source_note = "Source: NYC PLUTO")
+```
+
+Upper East Side-Lenox Hill-Roosevelt Island leads with `r scales::comma(housing_leaders$residential_units[1])` residential units.
+
+## 6.3 Residential Population Density
+
+```{r}
+#| label: residential-density-ranking
+
+density_area <- tract_analysis |>
+  filter(
+    population > 0,
+    is.finite(people_per_1000_sqft)
+  ) |>
+  slice_max(people_per_1000_sqft, n = 5, with_ties = FALSE)
+
+density_units <- tract_analysis |>
+  filter(
+    population > 0,
+    is.finite(people_per_unit)
+  ) |>
+  slice_max(people_per_unit, n = 5, with_ties = FALSE)
+
+bind_rows(
+  density_area |>
+    transmute(
+      metric = "Residents per 1,000 residential sq. ft.",
+      rank = row_number(),
+      tract_name,
+      population,
+      denominator = residential_area,
+      density = people_per_1000_sqft
+    ),
+  density_units |>
+    transmute(
+      metric = "Residents per residential unit",
+      rank = row_number(),
+      tract_name,
+      population,
+      denominator = residential_units,
+      density = people_per_unit
+    )
+) |>
+  gt(groupname_col = "metric") |>
+  tab_header(title = "Highest Residential Population Densities") |>
+  cols_label(
+    rank = "Rank",
+    tract_name = "Census tract",
+    population = "Residents",
+    denominator = "Area or units",
+    density = "Density"
+  ) |>
+  fmt_integer(columns = c(population, denominator)) |>
+  fmt_number(columns = density, decimals = 2)
+```
+
+Brooklyn Census Tract 18.01 leads both density measures, showing an extreme 794 residents per residential unit.
+
+```{r}
+#| label: group-quarters-validation
+
+group_quarters <- cache_data(
+  "nyc_group_quarters_2024.rds",
+  function() {
+    get_acs(
+      geography = "tract",
+      variables = c(group_population = "B26001_001"),
+      state = "NY",
+      county = nyc_counties,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+)
+
+density_diagnostic <- tract_analysis |>
+  left_join(
+    group_quarters |>
+      select(GEOID, group_populationE),
+    by = "GEOID"
+  ) |>
+  mutate(
+    household_population = population - group_populationE,
+    group_quarters_share = if_else(
+      population > 0,
+      group_populationE / population,
+      NA_real_
+    ),
+    adjusted_people_per_unit = if_else(
+      residential_units > 0 & household_population >= 0,
+      household_population / residential_units,
+      NA_real_
+    )
+  )
+
+density_diagnostic |>
+  filter(is.finite(people_per_unit)) |>
+  slice_max(people_per_unit, n = 5, with_ties = FALSE) |>
+  select(
+    tract_name,
+    population,
+    group_populationE,
+    group_quarters_share,
+    residential_units,
+    people_per_unit,
+    adjusted_people_per_unit
+  ) |>
+  gt() |>
+  tab_header(title = "Investigating Residential Density Outliers") |>
+  cols_label(
+    tract_name = "Census tract",
+    population = "Residents",
+    group_populationE = "Group quarters",
+    group_quarters_share = "Group quarters %",
+    residential_units = "Units",
+    people_per_unit = "Original ratio",
+    adjusted_people_per_unit = "Adjusted ratio"
+  ) |>
+  fmt_integer(
+    columns = c(
+      population,
+      group_populationE,
+      residential_units
+    )
+  ) |>
+  fmt_number(
+    columns = c(people_per_unit, adjusted_people_per_unit),
+    decimals = 2
+  ) |>
+  fmt_percent(
+    columns = group_quarters_share,
+    decimals = 1
+  ) |>
+  tab_source_note(
+    source_note = "Sources: ACS B26001 and NYC PLUTO"
+  )
+```
+
+## 6.4 Ecuadorian Population Concentration Outside NYC
+
+```{r}
+#| label: metro-concentration-ranking
+
+metro_analysis <- cbsa_population |>
+  st_drop_geometry() |>
+  filter(
+    str_detect(NAME, "Metro Area$"),
+    !str_detect(NAME, ", PR Metro Area$"),
+    totalE > 0,
+    !is.na(ecuadorianE)
+  ) |>
+  mutate(
+    ecuadorian_share = ecuadorianE / totalE
+  )
+
+stopifnot(nrow(metro_analysis) > 0)
+
+top_metros <- metro_analysis |>
+  filter(GEOID != "35620") |>
+  slice_max(ecuadorian_share, n = 5, with_ties = FALSE)
+
+top_metros |>
+  transmute(
+    rank = row_number(),
+    NAME,
+    totalE,
+    ecuadorianE,
+    ecuadorian_share
+  ) |>
+  gt() |>
+  tab_header(
+    title = "Highest Ecuadorian Population Concentrations",
+    subtitle = "Five leading metropolitan areas outside the NYC metro area"
+  ) |>
+  cols_label(
+    rank = "Rank",
+    NAME = "Metropolitan area",
+    totalE = "Total residents",
+    ecuadorianE = "Ecuadorian residents",
+    ecuadorian_share = "Population share"
+  ) |>
+  fmt_integer(columns = c(totalE, ecuadorianE)) |>
+  fmt_percent(columns = ecuadorian_share, decimals = 2) |>
+  data_color(
+    columns = ecuadorian_share,
+    palette = c("#EFF6FF", "#60A5FA")
+  ) |>
+  tab_source_note(source_note = "Source: 2020–2024 ACS")
+```
+
+Bridgeport-Stamford-Danbury leads outside New York at 2.70%, and three of the top five metros are in Connecticut.This ranking excludes the NYC metropolitan area, not NY State.
+
+## 6.5 Selected Non-NYC City
+
+
+```{r}
+#| label: danbury-demographics
+#| fig-width: 9
+#| fig-height: 5
+
+danbury_census <- cache_data(
+  "ct_hispanic_origin_2024.rds",
+  function() {
+    get_acs(
+      geography = "place",
+      state = "CT",
+      table = "B03001",
+      year = acs_year,
+      survey = "acs5"
+    )
+  }
+) |>
+  filter(GEOID == "0918430")
+
+stopifnot(nrow(danbury_census) > 0)
+
+census_labels <- load_variables(
+  acs_year,
+  "acs5",
+  cache = TRUE
+)
+
+danbury_total <- danbury_census |>
+  filter(variable == "B03001_001") |>
+  pull(estimate)
+
+# Keep detailed categories without double-counting subtotals.
+origin_codes <- sprintf(
+  "B03001_%03d",
+  c(4:7, 9:15, 17:26, 28:31)
+)
+
+danbury_origins <- danbury_census |>
+  filter(variable %in% origin_codes) |>
+  left_join(
+    census_labels |>
+      select(name, label),
+    by = c("variable" = "name")
+  ) |>
+  mutate(
+    origin = str_remove(label, "^.*!!"),
+    population_share = estimate / danbury_total
+  ) |>
+  slice_max(estimate, n = 10, with_ties = FALSE)
+
+danbury_ecuadorian <- danbury_census |>
+  filter(variable == "B03001_021") |>
+  pull(estimate)
+
+danbury_origins |>
+  ggplot(
+    aes(
+      x = population_share,
+      y = reorder(origin, population_share),
+      fill = origin == "Ecuadorian"
+    )
+  ) +
+  geom_col(width = 0.75, show.legend = FALSE) +
+  geom_text(
+    aes(
+      label = percent(population_share, accuracy = 0.1)
+    ),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = c(
+      "TRUE" = "#E0B000",
+      "FALSE" = "#0038A8"
+    )
+  ) +
+  scale_x_continuous(
+    labels = label_percent(),
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    title = "Hispanic Origins in Danbury, Connecticut",
+    subtitle = "Ten largest detailed Hispanic-origin groups",
+    x = "Share of all city residents",
+    y = NULL,
+    caption = "Source: ACS 2020–2024, Table B03001"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+
+```{r}
+#| label: danbury-broader-ancestry
+
+danbury_ancestry <- cache_data(
+  "ct_ancestry_2024.rds",
+  function() {
+    get_acs(
+      geography = "place",
+      state = "CT",
+      table = "B04006",
+      year = acs_year,
+      survey = "acs5"
+    )
+  }
+) |>
+  filter(GEOID == "0918430") |>
+  left_join(
+    census_labels |>
+      select(name, label),
+    by = c("variable" = "name")
+  ) |>
+  filter(
+    variable != "B04006_001",
+    !str_ends(label, ":")
+  ) |>
+  mutate(
+    ancestry = str_remove(label, "^.*!!"),
+    share = estimate / danbury_total
+  ) |>
+  filter(
+    !str_detect(
+      ancestry,
+      regex(
+        "other|unclassified|not reported|unknown",
+        ignore_case = TRUE
+      )
+    ),
+    estimate > 0
+  ) |>
+  slice_max(estimate, n = 10, with_ties = FALSE)
+
+danbury_ancestry |>
+  select(ancestry, estimate, share) |>
+  gt() |>
+  tab_header(
+    title = "Leading Reported Ancestries in Danbury"
+  ) |>
+  cols_label(
+    ancestry = "Ancestry",
+    estimate = "Estimated residents",
+    share = "Population share"
+  ) |>
+  fmt_integer(columns = estimate) |>
+  fmt_percent(columns = share, decimals = 1) |>
+  data_color(
+    columns = share,
+    palette = c("#EFF6FF", "#93C5FD"),
+    autocolor_text = FALSE
+  ) |>
+  tab_source_note(
+    source_note = "ACS B04006. Ancestry responses may overlap."
+  )
+```
+
+Danbury stands out because 11.3% of its residents are of Ecuadorian origin, making it a major local group alongside Italian (10.6%) and Brazilian (6.7%) ancestries
+
+## 6.6 National Distribution of Ecuadorian Americans
+
+```{r}
+#| label: national-population
+
+us_population <- cache_data(
+  "us_ecuadorian_2024.rds",
+  function() {
+    get_acs(
+      geography = "us",
+      variables = population_vars,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+)
+
+ny_state_population <- cache_data(
+  "ny_state_ecuadorian_2024.rds",
+  function() {
+    get_acs(
+      geography = "state",
+      state = "NY",
+      variables = population_vars,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+)
+
+us_ecuadorian <- us_population$ecuadorianE[1]
+nyc_ecuadorian <- sum(nyc_tracts$ecuadorianE, na.rm = TRUE)
+
+geographic_distribution <- tibble(
+  region = c("United States", "New York State", "New York City"),
+  population = c(
+    us_ecuadorian,
+    ny_state_population$ecuadorianE[1],
+    nyc_ecuadorian
+  )
+) |>
+  mutate(national_share = population / us_ecuadorian)
+
+geographic_distribution |>
+  gt() |>
+  tab_header(title = "Ecuadorian Americans in New York") |>
+  cols_label(
+    region = "Region",
+    population = "Ecuadorian residents",
+    national_share = "Share of US Ecuadorian population"
+  ) |>
+  fmt_integer(columns = population) |>
+  fmt_percent(columns = national_share, decimals = 2)
+
+national_metros <- metro_analysis |>
+  slice_max(ecuadorianE, n = 10, with_ties = FALSE) |>
+  mutate(
+    national_share = ecuadorianE / us_ecuadorian
+  )
+
+national_metros |>
+  select(NAME, ecuadorianE, national_share) |>
+  gt() |>
+  tab_header(
+    title = "Largest Ecuadorian Communities by Metro Area"
+  ) |>
+  cols_label(
+    NAME = "Metropolitan area",
+    ecuadorianE = "Ecuadorian residents",
+    national_share = "Share of US Ecuadorian population"
+  ) |>
+  fmt_integer(columns = ecuadorianE) |>
+  fmt_percent(columns = national_share, decimals = 2) |>
+  data_color(
+    columns = national_share,
+    palette = c("#EFF6FF", "#60A5FA")
+  )
+```
+
+Metropolitan New York dominates the national picture, holding 49.06% of all Ecuadorian Americans, far ahead of Miami at 5.36%. 
+
+## 6.7 Population and Residential Housing
+
+```{r}
+#| label: housing-population-analysis
+#| fig-width: 9
+#| fig-height: 6
+
+housing_plot_data <- tract_analysis |>
+  filter(
+    residential_units > 0,
+    population > 0
+  ) |>
+  mutate(
+    tooltip = paste0(
+      tract_name,
+      "\nResidents: ", comma(population),
+      "\nHousing units: ", comma(residential_units),
+      "\nResidents per unit: ", round(people_per_unit, 2)
+    )
+  )
+
+housing_model <- lm(
+  population ~ residential_units,
+  data = housing_plot_data
+)
+
+housing_correlation <- cor(
+  housing_plot_data$population,
+  housing_plot_data$residential_units
+)
+
+housing_plot <- ggplot(
+  housing_plot_data,
+  aes(x = residential_units, y = population)
+) +
+  geom_point_interactive(
+    aes(tooltip = tooltip, data_id = GEOID),
+    color = "#0038A8",
+    alpha = 0.45,
+    size = 1.8
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE,
+    color = "#E0B000"
+  ) +
+  scale_x_continuous(labels = label_comma()) +
+  scale_y_continuous(labels = label_comma()) +
+  labs(
+    title = "Population and Housing Across NYC",
+    subtitle = paste0(
+      "Pearson correlation: ",
+      round(housing_correlation, 3),
+      " | R-squared: ",
+      round(summary(housing_model)$r.squared, 3)
+    ),
+    x = "Residential units per tract",
+    y = "Residents per tract",
+    caption = "Sources: ACS 2020–2024 and NYC PLUTO"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+girafe(
+  ggobj = housing_plot,
+  width_svg = 9,
+  height_svg = 6
+) |>
+  girafe_options(
+    opts_hover(css = "fill:#F59E0B;stroke:#92400E;")
+  )
+```
+
+Residential units and population show a clear positive linear relationship, with a Pearson correlation of `r round(housing_correlation, 3)`.
+
+## 6.8 Tallest Buildings by Neighborhood
+
+
+```{r}
+#| label: tallest-neighborhoods
+#| fig-width: 9
+#| fig-height: 6
+
+# Flag implausible floor counts using a conservative upper bound.
+floor_limit <- 150
+
+height_anomalies <- pluto_clean |>
+  filter(numfloors > floor_limit) |>
+  select(bbl, borough, GEOID, numfloors)
+
+height_anomalies |>
+  gt() |>
+  tab_header(title = "Flagged PLUTO Building Records") |>
+  cols_label(
+    bbl = "Tax lot",
+    borough = "Borough",
+    GEOID = "Census tract",
+    numfloors = "Recorded floors"
+  )
+
+# Recalculate neighborhood maxima using plausible records.
+height_leaders <- pluto_clean |>
+  filter(
+    !is.na(numfloors),
+    between(numfloors, 1, floor_limit)
+  ) |>
+  inner_join(tract_lookup, by = "GEOID") |>
+  filter(!is.na(nta2020)) |>
+  group_by(nta2020) |>
+  summarise(
+    max_floors = max(numfloors),
+    .groups = "drop"
+  ) |>
+  left_join(
+    nyc_nta |>
+      st_drop_geometry() |>
+      select(nta2020, ntaname, boroname),
+    by = "nta2020"
+  ) |>
+  slice_max(max_floors, n = 10, with_ties = FALSE)
+
+height_leaders |>
+  ggplot(
+    aes(
+      x = max_floors,
+      y = reorder(ntaname, max_floors)
+    )
+  ) +
+  geom_col(fill = "#0038A8", width = 0.7) +
+  geom_text(
+    aes(label = max_floors),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "NYC's Tallest Neighborhoods",
+    subtitle = "Screened building floor counts",
+    x = "Maximum recorded floors",
+    y = NULL,
+    caption = paste0(
+      "Source: NYC PLUTO | Records above ",
+      floor_limit,
+      " floors excluded: ",
+      nrow(height_anomalies)
+    )
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+I screened the PLUTO data to catch entry errors and removed one impossible 342.87-floor record in Brooklyn. After cleaning, Financial District-Battery Park City leads the city with a maximum of 104 floors.
+
+## 6.9 Geographic Population Density
+
+```{r}
+#| label: nyc-density-map
+#| fig-width: 9
+#| fig-height: 9
+
+tract_land <- cache_data(
+  "ny_tract_land_area_2024.rds",
+  function() {
+    tigris::tracts(
+      state = "NY",
+      year = acs_year,
+      cb = TRUE
+    ) |>
+      st_drop_geometry() |>
+      select(GEOID, ALAND)
+  }
+)
+
+tract_density_map <- nyc_tracts |>
+  left_join(tract_land, by = "GEOID") |>
+  mutate(
+    land_sq_miles = ALAND / 2589988.11,
+    population_density = if_else(
+      land_sq_miles > 0,
+      totalE / land_sq_miles,
+      NA_real_
+    ),
+    tooltip = paste0(
+      NAME,
+      "\nResidents: ", comma(totalE),
+      "\nResidents per sq. mile: ",
+      comma(population_density, accuracy = 1)
+    )
+  )
+
+density_map_plot <- ggplot(tract_density_map) +
+  geom_sf_interactive(
+    aes(
+      fill = population_density,
+      tooltip = tooltip,
+      data_id = GEOID
+    ),
+    color = NA
+  ) +
+  scale_fill_viridis_c(
+    option = "magma",
+    trans = "sqrt",
+    labels = label_comma(),
+    na.value = "grey90",
+    name = "Residents\nper sq. mile"
+  ) +
+  labs(
+    title = "Population Density Across New York City",
+    subtitle = "Residents per square mile of land",
+    caption = "Sources: ACS 2020–2024 and Census TIGER/Line"
+  ) +
+  theme_void(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    legend.position = "right"
+  )
+
+girafe(
+  ggobj = density_map_plot,
+  width_svg = 9,
+  height_svg = 9
+) |>
+  girafe_options(
+    opts_hover(css = "stroke:#00BFFF;stroke-width:2;")
+  )
+```
+
+The map shows the densest population clusters running through Manhattan and spilling into nearby parts of Brooklyn and the Bronx, while Staten Island and outer Queens remain much less dense.
+
+## 6.10 Population in Primarily Commercial Areas
+
+```{r}
+#| label: commercial-population
+
+commercial_summary <- tibble(
+  threshold = c(0.40, 0.50, 0.60)
+) |>
+  mutate(
+    tract_count = map_int(
+      threshold,
+      function(x) {
+        sum(tract_analysis$commercial_share > x, na.rm = TRUE)
+      }
+    ),
+    residents = map_dbl(
+      threshold,
+      function(x) {
+        sum(
+          tract_analysis$population[
+            which(tract_analysis$commercial_share > x)
+          ],
+          na.rm = TRUE
+        )
+      }
+    ),
+    population_share = residents /
+      sum(tract_analysis$population, na.rm = TRUE)
+  )
+
+commercial_summary |>
+  gt() |>
+  tab_header(
+    title = "Living in Commercial New York",
+    subtitle = "Sensitivity to the definition of commercial areas"
+  ) |>
+  cols_label(
+    threshold = "Commercial floor-area threshold",
+    tract_count = "Census tracts",
+    residents = "Residents",
+    population_share = "Share of NYC residents"
+  ) |>
+  fmt_percent(
+    columns = c(threshold, population_share),
+    decimals = 2
+  ) |>
+  fmt_integer(columns = c(tract_count, residents)) |>
+  tab_style(
+    style = list(
+      cell_fill(color = "#DBEAFE"),
+      cell_text(weight = "bold")
+    ),
+    locations = cells_body(
+      rows = threshold == 0.50
+    )
+  )
+```
+
+I defined "primarily commercial" tracts as those where commercial floor area makes up greater than 50% of the total, which covers 537,981 residents, or `r scales::percent(commercial_summary$population_share[commercial_summary$threshold == 0.50], accuracy = 0.01)` of NYC. The result is sensitive to this cutoff, shifting from 11.48% at a 40% threshold down to 3.40% at 60%.
+
+# Welcomed by the New Colossus 🇪🇨
+
+
+<div style="height:12px; background:linear-gradient(to right,#FCD116 0%,#FCD116 50%,#0038A8 50%,#0038A8 75%,#CE1126 75%,#CE1126 100%); border-radius:3px; margin-bottom:20px;"></div>
+
+
+Ecuadorian roots in the U.S run deeper than many people realize. The first steady wave arrived in the 1950s and 1960s, largely from the southern highland provinces of Azuay and Cañar. Early ties grew out of the Panama hat trade, which linked Ecuadorian workers directly to New York importers. Once those immigrants settled, family reunification and word-of-mouth created neighbors north. When a severe economic crisis hit Ecuador in the late 1990s, those established communities became a lifeline for thousands of new arrivals (Jokisch, 2014).
+
+## Ecuadorian Communities Across America 🇪🇨
+
+```{r}
+#| label: atlas-national-map
+#| fig-width: 11
+#| fig-height: 7
+
+us_states <- cache_data(
+  "us_state_boundaries_2024.rds",
+  function() {
+    tigris::states(
+      year = acs_year,
+      cb = TRUE
+    )
+  }
+) |>
+  filter(
+    STUSPS %in% c(state.abb, "DC"),
+    !STUSPS %in% c("AK", "HI")
+  ) |>
+  st_transform(5070)
+
+national_map_data <- cbsa_population |>
+  filter(
+    str_detect(NAME, "Metro Area$"),
+    !str_detect(NAME, ", (AK|HI|PR) Metro Area$"),
+    ecuadorianE > 0,
+    totalE > 0
+  ) |>
+  st_transform(5070) |>
+  st_point_on_surface() |>
+  mutate(
+    ecuadorian_share = ecuadorianE / totalE,
+    tooltip = paste0(
+      NAME,
+      "\nEcuadorian residents: ", comma(ecuadorianE),
+      "\nLocal population share: ",
+      percent(ecuadorian_share, accuracy = 0.01),
+      "\nNational population share: ",
+      percent(ecuadorianE / us_ecuadorian, accuracy = 0.01)
+    )
+  ) |>
+  arrange(desc(ecuadorianE))
+
+national_atlas_map <- ggplot() +
+  geom_sf(
+    data = us_states,
+    fill = "#F1F5F9",
+    color = "#CBD5E1",
+    linewidth = 0.25
+  ) +
+  geom_sf_interactive(
+    data = national_map_data,
+    aes(
+      size = ecuadorianE,
+      tooltip = tooltip,
+      data_id = GEOID
+    ),
+    color = "#0038A8",
+    alpha = 0.65
+  ) +
+  scale_size_area(
+    max_size = 17,
+    labels = label_comma(),
+    name = "Ecuadorian\nresidents"
+  ) +
+  labs(
+    title = "Ecuadorian Communities Across America",
+    subtitle = "Population by metropolitan area in the contiguous United States",
+    caption = "Source: 2020–2024 American Community Survey"
+  ) +
+  theme_void(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18),
+    legend.position = "bottom"
+  )
+
+girafe(
+  ggobj = national_atlas_map,
+  width_svg = 11,
+  height_svg = 7
+) |>
+  girafe_options(
+    opts_hover(css = "fill:#E0B000;stroke:#92400E;")
+  )
+```
+
+Today, about 910,779 Ecuadorian-origin residents live in the United States, and nearly half (49.06%) live in the New York metro area. Miami ranks a distant second (5.36%), followed by Chicago (3.88%) and Los Angeles (3.24%).
+
+## Ecuadorian Communities in New York City
+
+```{r}
+#| label: atlas-nyc-linked-map
+#| fig-width: 13
+#| fig-height: 8
+
+nyc_atlas <- nta_population |>
+  mutate(
+    tooltip = paste0(
+      ntaname,
+      "\nBorough: ", boroname,
+      "\nEcuadorian residents: ", comma(ecuadorian),
+      "\nPopulation share: ",
+      percent(ecuadorian_share, accuracy = 0.1)
+    )
+  )
+
+top_neighborhoods <- nyc_atlas |>
+  st_drop_geometry() |>
+  filter(population > 0) |>
+  slice_max(ecuadorian, n = 10, with_ties = FALSE) |>
+  mutate(
+    short_name = str_wrap(ntaname, width = 25)
+  )
+
+nyc_atlas_map <- ggplot(nyc_atlas) +
+  geom_sf_interactive(
+    aes(
+      fill = ecuadorian_share,
+      tooltip = tooltip,
+      data_id = nta2020
+    ),
+    color = "white",
+    linewidth = 0.15
+  ) +
+scale_fill_gradient(
+  low = "#EFF6FF",
+  high = "#0038A8",
+  limits = c(0, 0.35),
+  oob = scales::squish,
+  breaks = c(0, 0.10, 0.20, 0.30, 0.35),
+  labels = c("0%", "10%", "20%", "30%", "35%+"),
+  na.value = "#E5E7EB",
+  name = "Ecuadorian share"
+) +
+  labs(
+    title = "Neighborhood Concentration"
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+
+nyc_atlas_bars <- ggplot(
+  top_neighborhoods,
+  aes(
+    x = ecuadorian,
+    y = reorder(short_name, ecuadorian)
+  )
+) +
+  geom_col_interactive(
+    aes(
+      tooltip = tooltip,
+      data_id = nta2020
+    ),
+    fill = "#0038A8",
+    width = 0.75
+  ) +
+  geom_text(
+    aes(label = comma(ecuadorian)),
+    hjust = -0.15,
+    size = 3
+  ) +
+  scale_x_continuous(
+    labels = label_comma(),
+    expand = expansion(mult = c(0, 0.22))
+  ) +
+  labs(
+    title = "Ten Largest Communities",
+    x = "Ecuadorian residents",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+linked_atlas <- nyc_atlas_map +
+  nyc_atlas_bars +
+  plot_layout(widths = c(1.2, 1)) +
+  plot_annotation(
+    title = "Ecuadorian New York",
+    subtitle = "Explore population concentration and community size",
+    caption = "Sources: ACS 2020–2024 and NYC Planning NTAs",
+    theme = theme(
+      plot.title = element_text(face = "bold", size = 18)
+    )
+  )
+
+girafe(
+  ggobj = linked_atlas,
+  width_svg = 13,
+  height_svg = 8
+) |>
+  girafe_options(
+    opts_hover(css = "fill:#F59E0B;stroke:#92400E;"),
+    opts_sizing(rescale = TRUE)
+  )
+```
+
+New York City is home to about 204,936 Ecuadorian-origin residents, with Queens at the center of the community. Eight of the city's ten largest Ecuadorian neighborhoods are in Queens. Corona has the largest population at 15,938 residents (23.67%), while North Corona has the highest local share at 33.29% (12,823 residents).
+
+```{r}
+#| label: neighborhood-atlas-summary
+
+top_neighborhoods |>
+  select(
+    ntaname,
+    boroname,
+    population,
+    ecuadorian,
+    ecuadorian_share
+  ) |>
+  gt() |>
+  tab_header(
+    title = "NYC's Largest Ecuadorian Communities"
+  ) |>
+  cols_label(
+    ntaname = "Neighborhood",
+    boroname = "Borough",
+    population = "All residents",
+    ecuadorian = "Ecuadorian residents",
+    ecuadorian_share = "Local share"
+  ) |>
+  fmt_integer(columns = c(population, ecuadorian)) |>
+  fmt_percent(
+    columns = ecuadorian_share,
+    decimals = 2
+  ) |>
+  data_color(
+    columns = ecuadorian_share,
+    palette = c("#EFF6FF", "#93C5FD"),
+    autocolor_text = FALSE
+  ) |>
+  tab_source_note(
+    source_note = "Source: ACS 2020–2024"
+  )
+```
+
+Danbury, Connecticut shows how a smaller city can have a stronger local concentration than New York. Danbury's 9,851 Ecuadorian-origin residents are a small fraction of NYC's 204,936, yet they make up 11.3% of the city compared with 2.4% in NYC.
+
+## Migration and Housing Context
+
+```{r}
+#| label: additional-census-context
+
+context_vars <- c(
+  population_vars,
+  ecuador_born = "B05006_170",
+  occupied = "B25003_001",
+  renter = "B25003_003",
+  median_rent_burden = "B25071_001"
+)
+
+us_context <- cache_data(
+  "us_migration_housing_2024.rds",
+  function() {
+    get_acs(
+      geography = "us",
+      variables = context_vars,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+)
+
+nyc_context <- cache_data(
+  "ny_places_migration_housing_2024.rds",
+  function() {
+    get_acs(
+      geography = "place",
+      state = "NY",
+      variables = context_vars,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+) |>
+  filter(GEOID == "3651000")
+
+danbury_context <- cache_data(
+  "ct_places_migration_housing_2024.rds",
+  function() {
+    get_acs(
+      geography = "place",
+      state = "CT",
+      variables = context_vars,
+      year = acs_year,
+      survey = "acs5",
+      output = "wide"
+    )
+  }
+) |>
+  filter(GEOID == "0918430")
+
+stopifnot(
+  nrow(us_context) == 1,
+  nrow(nyc_context) == 1,
+  nrow(danbury_context) == 1
+)
+
+community_context <- bind_rows(
+  us_context |> mutate(region = "United States"),
+  nyc_context |> mutate(region = "New York City"),
+  danbury_context |> mutate(region = "Danbury, CT")
+) |>
+  transmute(
+    region,
+    origin_population = ecuadorianE,
+    origin_share = ecuadorianE / totalE,
+    born_in_ecuador = ecuador_bornE,
+    renter_share = renterE / occupiedE,
+    median_rent_burden = median_rent_burdenE / 100
+  )
+
+community_context |>
+  gt() |>
+  tab_header(
+    title = "Migration and Housing Across Three Geographies"
+  ) |>
+  cols_label(
+    region = "Geography",
+    origin_population = "Ecuadorian origin",
+    origin_share = "Population share",
+    born_in_ecuador = "Born in Ecuador",
+    renter_share = "Renter households",
+    median_rent_burden = "Median rent burden"
+  ) |>
+  fmt_integer(
+    columns = c(origin_population, born_in_ecuador)
+  ) |>
+  fmt_percent(
+    columns = c(
+      origin_share,
+      renter_share,
+      median_rent_burden
+    ),
+    decimals = 1
+  ) |>
+  tab_source_note(
+    source_note = "Source: ACS 2020–2024, B03001, B05006, B25003 and B25071"
+  )
+```
+
+Birthplace and housing data add helpful context. Nationwide, 536,972 residents were born in Ecuador, including 133,149 in NYC and 6,703 in Danbury, which shows that many Ecuadorian Americans are U.S.-born. Renting is much more common in NYC (67.2%) than in Danbury (46.2%) or the U.S. overall (34.8%), yet median rent burden is nearly the same across all three at about 31%
+
+Growing up in Brooklyn, I always knew Queens held a larger Ecuadorian community. My family often went there on weekends to visit restaurants and bakeries for the dishes we missed from home, showing how food can keep cultural identity alive. In the data, Connecticut's large Ecuadorian population surprised me most. I expected Florida to rank high, not New England.
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+ChatGPT was used to help write the code in this project, but all non-code text was generated without the use of any Generative AI tools. Additionally, ChatGPT was used to provide additional background information on the topic and to brainstorm ideas for the final open-ended prompt.
+
+:::
+
+
+# References
+
+Jokisch, B. D. (2014, November 24). *Ecuador: From mass emigration to return migration?* Migration Policy Institute. [Read article](https://www.migrationpolicy.org/journal/country-profile/ecuador-mass-emigration-return-migration)
